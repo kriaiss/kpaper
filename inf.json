@@ -1,12 +1,22 @@
 {
   "name": "kpaper",
   "author": "kriaiss",
-  "version": "1.0.1",
-  "description": "simple live wallpaper engine",
+  "version": "1.0.2",
+  "ktools_version": "2.0.0",
+  "description": "looping video wallpaper player and desktop widget host for macos",
+  "readme": "looping desktop video wallpaper player and desktop widget host for macos.\n\n**highlights:**\n- **video wallpapers**: plays muted looping `.mp4` and `.mov` videos behind desktop icons on the chosen monitor\n- **power-aware playback**: pauses automatically when your mac sleeps or locks and resumes on wake\n- **static wallpaper sync**: optionally updates your macos desktop wallpaper image from the video (requires `ffmpeg`)\n- **controls & widgets**: toggle playback, pick a video file, switch monitor, and display desktop widget plugins\n\n**requires:** optional `ffmpeg` (only for static wallpaper sync) · **dependencies:** none",
+  "preview": "kpaper_dark.png",
+  "screenshots": [
+    "kpaper_dark.png",
+    "kpaper_light.png"
+  ],
   "dependencies": [],
   "settings": [
     "toggle wallpaper",
     "select video wallpaper",
     "change monitor"
+  ],
+  "preserve": [
+    "kpaper.json"
   ]
 }

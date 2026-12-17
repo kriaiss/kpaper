@@ -2,14 +2,60 @@ import objc
 import os
 import json
 import subprocess
-import gc
-from AppKit import NSWorkspace, NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorStationary, NSWindowCollectionBehaviorIgnoresCycle
+from AppKit import NSWorkspace, NSURL, NSScreen, NSWindowCollectionBehaviorCanJoinAllSpaces, NSWindowCollectionBehaviorStationary, NSWindowCollectionBehaviorIgnoresCycle
+from Foundation import NSDictionary
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QFileDialog, QApplication
 from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PyQt6.QtMultimediaWidgets import QVideoWidget
-from PyQt6.QtCore import Qt, QUrl, QTimer
+from PyQt6.QtCore import Qt, QUrl, QTimer, QThread, pyqtSignal
 from PyQt6.QtGui import QAction
+from PyQt6.sip import isdeleted
 from main import WallpaperWindow
+
+
+class WallpaperSyncWorker(QThread):
+    extracted_signal = pyqtSignal(str)
+    status_signal = pyqtSignal(str)
+
+    def __init__(self, mode, path=None, thumb_path=None):
+        super().__init__()
+        self.mode = mode
+        self.path = path
+        self.thumb_path = thumb_path
+
+    def run(self):
+        import time
+
+        if self.mode == "extract":
+            ffmpeg_bin = None
+            for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]:
+                if os.path.exists(p) and os.access(p, os.X_OK):
+                    ffmpeg_bin = p
+                    break
+            if not ffmpeg_bin:
+                self.status_signal.emit("ffmpeg not found, sync skipped")
+                return
+            thumb_path = self.thumb_path or os.path.expanduser("~/.kpaper_static.jpg")
+            try:
+                subprocess.run(
+                    [ffmpeg_bin, '-y', '-i', self.path, '-ss', '0', '-vframes', '1', '-q:v', '2', thumb_path],
+                    check=True,
+                    capture_output=True
+                )
+                time.sleep(0.3)
+                self.extracted_signal.emit(thumb_path)
+            except Exception as e:
+                self.status_signal.emit("failed to sync static frame")
+                print(f"kpaper ffmpeg sync error: {e}")
+        elif self.mode == "sync_dock":
+            try:
+                script = f'tell application "System Events" to set picture of every desktop to "{self.thumb_path}"'
+                subprocess.run(['osascript', '-e', script], check=False, capture_output=True)
+                subprocess.run(['killall', 'Dock'], check=False, capture_output=True)
+                self.status_signal.emit("wallpaper synced")
+            except Exception as e:
+                self.status_signal.emit("failed to sync static frame")
+                print(f"kpaper dock sync error: {e}")
 
 class KPaperWindow(WallpaperWindow):
     def __init__(self, ktools):
@@ -67,6 +113,29 @@ class Plugin:
         self.config = {}
         self.widgets = []
         self.shell = None
+        self._sync_workers = []
+
+        self.screen_timer = QTimer()
+        self.screen_timer.setSingleShot(True)
+        self.screen_timer.timeout.connect(self.on_screen_changed)
+
+        app = QApplication.instance()
+        if app:
+            app.screenAdded.connect(self._schedule_screen_update)
+            app.screenRemoved.connect(self._schedule_screen_update)
+            app.primaryScreenChanged.connect(self._schedule_screen_update)
+            for s in app.screens():
+                s.geometryChanged.connect(self._schedule_screen_update)
+                s.availableGeometryChanged.connect(self._schedule_screen_update)
+
+        try:
+            from AppKit import NSNotificationCenter
+            self.screen_notif_center = NSNotificationCenter.defaultCenter()
+            self.screen_notif_center.addObserver_selector_name_object_(
+                self, "handleScreenParams:", "NSApplicationDidChangeScreenParametersNotification", None
+            )
+        except Exception:
+            pass
         
         self._load_config()
         self.load_config_and_run() 
@@ -78,10 +147,52 @@ class Plugin:
         pass
 
     def unload(self):
+        if hasattr(self, 'screen_timer') and self.screen_timer:
+            self.screen_timer.stop()
+            self.screen_timer = None
+
+        app = QApplication.instance()
+        if app:
+            try:
+                app.screenAdded.disconnect(self._schedule_screen_update)
+            except Exception:
+                pass
+            try:
+                app.screenRemoved.disconnect(self._schedule_screen_update)
+            except Exception:
+                pass
+            try:
+                app.primaryScreenChanged.disconnect(self._schedule_screen_update)
+            except Exception:
+                pass
+            for s in app.screens():
+                try:
+                    s.geometryChanged.disconnect(self._schedule_screen_update)
+                except Exception:
+                    pass
+                try:
+                    s.availableGeometryChanged.disconnect(self._schedule_screen_update)
+                except Exception:
+                    pass
+
+        try:
+            if hasattr(self, 'screen_notif_center') and self.screen_notif_center:
+                self.screen_notif_center.removeObserver_(self)
+        except Exception:
+            pass
+
         try:
             self.workspace_center.removeObserver_(self)
         except Exception: 
             pass
+
+        for w in list(getattr(self, "_sync_workers", [])):
+            try:
+                if w.isRunning():
+                    w.wait(500)
+            except Exception:
+                pass
+        self._sync_workers = []
 
         self.unload_wallpaper()
 
@@ -94,8 +205,6 @@ class Plugin:
             except Exception: 
                 pass
         self.widgets.clear()
-
-        gc.collect()
 
         if hasattr(self, 'action'):
             try:
@@ -143,7 +252,7 @@ class Plugin:
             widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             widget.show()
             
-            QTimer.singleShot(100, lambda: self._apply_widget_native_flags(widget))
+            QTimer.singleShot(100, lambda w=widget: self._apply_widget_native_flags(w))
             
             self.widgets.append(widget)
             # remove destroyed widgets or self.widgets hoards zombies forever
@@ -154,6 +263,8 @@ class Plugin:
             return None
 
     def _apply_widget_native_flags(self, widget):
+        if widget is None or isdeleted(widget):
+            return
         try:
             view_ptr = int(widget.winId())
             ns_view = objc.objc_object(c_void_p=view_ptr)
@@ -199,13 +310,13 @@ class Plugin:
                     shell.player.setSource(new_src)
                 shell.show()
                 shell.player.play()
-                self.ktools.notify("live wallpaper: ON")
+                self.ktools.notify("live wallpaper: on")
             else:
                 self.ktools.notify("no video selected")
                 return
         else:
             self.unload_wallpaper()
-            self.ktools.notify("live wallpaper: OFF")
+            self.ktools.notify("live wallpaper: off")
 
         self.config["enabled"] = new_state
         self._save_config()
@@ -218,7 +329,6 @@ class Plugin:
             self.shell.hide()
             self.shell.deleteLater()
             self.shell = None
-            gc.collect()
 
     # pause instead of nuking player/window or macos desktop layer leaks 8mb per wake
     @objc.python_method
@@ -252,6 +362,60 @@ class Plugin:
         if idx < len(screens):
             return screens[idx].geometry()
         return QApplication.primaryScreen().geometry()
+
+    def _schedule_screen_update(self, *args):
+        if hasattr(self, 'screen_timer') and self.screen_timer:
+            self.screen_timer.start(250)
+
+    import objc
+    @objc.python_method
+    def handleScreenParams_(self, notification=None):
+        self._schedule_screen_update()
+
+    def on_screen_changed(self):
+        screens = QApplication.screens()
+        if not screens:
+            return
+
+        app = QApplication.instance()
+        if app:
+            for s in screens:
+                try:
+                    s.geometryChanged.disconnect(self._schedule_screen_update)
+                    s.availableGeometryChanged.disconnect(self._schedule_screen_update)
+                except Exception:
+                    pass
+                s.geometryChanged.connect(self._schedule_screen_update)
+                s.availableGeometryChanged.connect(self._schedule_screen_update)
+
+        current_idx = self.config.get("monitor_index", 0)
+        if current_idx >= len(screens):
+            self.config["monitor_index"] = 0
+            self._save_config()
+
+        target_geom = self.get_target_screen_geometry()
+
+        if self.shell:
+            self.shell.setGeometry(target_geom)
+            if hasattr(self.shell, 'video_widget') and self.shell.video_widget:
+                self.shell.video_widget.setGeometry(0, 0, target_geom.width(), target_geom.height())
+
+        alive_widgets = []
+        for w in self.widgets:
+            try:
+                from PyQt6.sip import isdeleted
+                if isdeleted(w):
+                    continue
+                if hasattr(w, "on_screen_changed"):
+                    w.on_screen_changed(target_geom)
+                else:
+                    target_x = target_geom.x() + (target_geom.width() - w.width()) // 2
+                    target_y = target_geom.y() + (target_geom.height() - w.height()) // 2
+                    w.move(target_x, target_y)
+                alive_widgets.append(w)
+            except Exception:
+                pass
+        self.widgets = alive_widgets
 
     def change_monitor(self):
         screens = QApplication.screens()
@@ -293,44 +457,39 @@ class Plugin:
                 self.ktools.notify("error saving config")
                 print(f"kpaper config error: {e}")
 
+    def _on_sync_worker_finished(self, worker):
+        if worker in self._sync_workers:
+            self._sync_workers.remove(worker)
+        worker.deleteLater()
+
+    def _on_frame_extracted(self, thumb_path):
+        try:
+            workspace = NSWorkspace.sharedWorkspace()
+            file_url = NSURL.fileURLWithPath_(thumb_path)
+            options = NSDictionary.dictionary()
+            for screen in NSScreen.screens():
+                workspace.setDesktopImageURL_forScreen_options_error_(file_url, screen, options, None)
+        except Exception as e:
+            print(f"kpaper workspace wallpaper error: {e}")
+
+        dock_worker = WallpaperSyncWorker("sync_dock", thumb_path=thumb_path)
+        self._sync_workers.append(dock_worker)
+        dock_worker.status_signal.connect(self.ktools.notify)
+        dock_worker.finished.connect(lambda w=dock_worker: self._on_sync_worker_finished(w))
+        dock_worker.start()
+
     def apply_wallpaper(self, path):
-        import time
         shell = self.ensure_shell()
         new_src = QUrl.fromLocalFile(path)
         if shell.player.source() != new_src:
             shell.player.setSource(new_src)
         shell.show()
         shell.player.play()
-        
-        ffmpeg_bin = None
-        for p in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]:
-            if os.path.exists(p) and os.access(p, os.X_OK):
-                ffmpeg_bin = p
-                break
-                
-        if ffmpeg_bin:
-            thumb_path = os.path.expanduser("~/.kpaper_static.jpg")
-            try:
-                subprocess.run([ffmpeg_bin, '-y', '-i', path, '-ss', '0', '-vframes', '1', '-q:v', '2', thumb_path], check=True, capture_output=True)
-                time.sleep(0.3)
-                
-                from AppKit import NSWorkspace, NSURL, NSScreen
-                from Foundation import NSDictionary
-                
-                workspace = NSWorkspace.sharedWorkspace()
-                file_url = NSURL.fileURLWithPath_(thumb_path)
-                options = NSDictionary.dictionary()
-                
-                for screen in NSScreen.screens():
-                    workspace.setDesktopImageURL_forScreen_options_error_(file_url, screen, options, None)
-                    
-                script = f'tell application "System Events" to set picture of every desktop to "{thumb_path}"'
-                subprocess.run(['osascript', '-e', script], check=False, capture_output=True)
-                subprocess.run(['killall', 'Dock'], check=False, capture_output=True)
-                
-                self.ktools.notify("wallpaper synced")
-            except Exception as e:
-                self.ktools.notify("failed to sync static frame")
-                print(f"kpaper ffmpeg sync error: {e}")
-        else:
-            self.ktools.notify("ffmpeg not found, sync skipped")
+
+        thumb_path = os.path.expanduser("~/.kpaper_static.jpg")
+        extract_worker = WallpaperSyncWorker("extract", path=path, thumb_path=thumb_path)
+        self._sync_workers.append(extract_worker)
+        extract_worker.extracted_signal.connect(self._on_frame_extracted)
+        extract_worker.status_signal.connect(self.ktools.notify)
+        extract_worker.finished.connect(lambda w=extract_worker: self._on_sync_worker_finished(w))
+        extract_worker.start()
